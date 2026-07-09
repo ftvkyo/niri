@@ -18,6 +18,7 @@ use zbus::object_server::SignalEmitter;
 use crate::dbus::mutter_screen_cast::{self, CursorMode, ScreenCastToNiri, StreamTargetId};
 use crate::niri::{CastTarget, Niri, OutputRenderElements, PointerRenderElements, State};
 use crate::niri_render_elements;
+use crate::render_helpers::blend::set_sdr_capture_blend;
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, CastSessionId, CastStreamId};
 use crate::window::mapped::{MappedId, WindowCastRenderElements};
@@ -238,6 +239,10 @@ impl State {
                 let cursor_data =
                     CursorData::compute(&elements, main_start, pointer_location, scale);
 
+                set_sdr_capture_blend(
+                    renderer,
+                    self.niri.output_capture_reference_luminance(output),
+                );
                 if cast.dequeue_buffer_and_render(
                     renderer,
                     &elements,
@@ -598,6 +603,7 @@ impl Niri {
             }
             let cursor_data = cursor_data.as_ref().unwrap();
 
+            set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
             if cast.dequeue_buffer_and_render(renderer, &elements, cursor_data, size, scale) {
                 cast.record_frame_time(target_presentation_time);
             }
@@ -685,6 +691,7 @@ impl Niri {
 
             let cursor_data = CursorData::compute(&elements, main_start, pointer_location, scale);
 
+            set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
             if cast.dequeue_buffer_and_render(renderer, &elements, &cursor_data, bbox.size, scale) {
                 cast.record_frame_time(target_presentation_time);
             }

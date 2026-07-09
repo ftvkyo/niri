@@ -170,7 +170,9 @@ use crate::protocols::gamma_control::GammaControlManagerState;
 use crate::protocols::mutter_x11_interop::MutterX11InteropManagerState;
 use crate::protocols::output_management::OutputManagementManagerState;
 use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
-use crate::render_helpers::blend::BlendSurfaceRenderElement;
+use crate::render_helpers::blend::{
+    set_sdr_capture_blend, BlendSurfaceRenderElement, DEFAULT_REFERENCE_LUMINANCE,
+};
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
@@ -2778,6 +2780,13 @@ impl Niri {
                 }
             }
         }
+    }
+
+    pub(crate) fn output_capture_reference_luminance(&self, output: &Output) -> f64 {
+        let desc = self.output_blend_description(output);
+        desc.luminances
+            .map(|(_, _, reference)| reference as f64)
+            .unwrap_or(DEFAULT_REFERENCE_LUMINANCE)
     }
 
     /// The image description we'd prefer a window to use, given the output it is on.
@@ -6126,6 +6135,10 @@ impl Niri {
 
                         screencopy.damage(damages);
 
+                        set_sdr_capture_blend(
+                            renderer,
+                            self.output_capture_reference_luminance(output),
+                        );
                         let render_result =
                             screencopy
                                 .buffer()
@@ -6180,6 +6193,7 @@ impl Niri {
             elements.push(elem);
         });
 
+        let reference_luminance = self.output_capture_reference_luminance(output);
         let Some(damage_tracker) = self.screencopy_state.damage_tracker(manager) else {
             error!("screencopy queue must not be deleted as long as frames exist");
             bail!("screencopy queue missing");
@@ -6187,6 +6201,7 @@ impl Niri {
 
         let (_damages, states) =
             Self::damage_screencopy_internal(output, &elements, damage_tracker, &screencopy);
+        set_sdr_capture_blend(renderer, reference_luminance);
         let res = screencopy
             .buffer()
             .render(renderer, damage_tracker, &elements, states);
@@ -6314,6 +6329,7 @@ impl Niri {
                 .collect();
 
             let buffer_size = Size::<i32, BufferCoords>::from((size.w, size.h));
+            set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
             if !self.capture_image_copy_frame(
                 renderer,
                 s,
@@ -6410,6 +6426,7 @@ impl Niri {
                 })
                 .collect();
 
+            set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
             if !self.capture_image_copy_frame(
                 renderer,
                 s,
@@ -6843,6 +6860,7 @@ impl Niri {
         let size = transform.transform_size(size);
 
         let scale = Scale::from(output.current_scale().fractional_scale());
+        set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
         let ctx = RenderCtx {
             renderer,
             target: RenderTarget::ScreenCapture,
@@ -6898,6 +6916,7 @@ impl Niri {
         }
         let pointer_count = elements.len();
 
+        set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
         let ctx = RenderCtx {
             renderer,
             target: RenderTarget::ScreenCapture,
@@ -7076,6 +7095,7 @@ impl Niri {
             let size = transform.transform_size(size);
 
             let scale = output.current_scale().fractional_scale();
+            set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
             let ctx = RenderCtx {
                 renderer,
                 target: RenderTarget::ScreenCapture,
