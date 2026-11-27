@@ -5158,8 +5158,10 @@ impl Niri {
 
         self.update_render_elements(Some(output));
 
+        let monitors_active = self.monitors_active && backend.is_active();
+
         let mut res = RenderResult::Skipped;
-        if self.monitors_active {
+        if monitors_active {
             let state = self.output_state.get_mut(output).unwrap();
             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
             state.unfinished_animations_remain |=
@@ -5201,9 +5203,13 @@ impl Niri {
             };
         }
 
-        // Update the lock render state on successful render, or if monitors are inactive. When
-        // monitors are inactive on a TTY, they have no framebuffer attached, so no sensitive data
-        // from a last render will be visible.
+        // Update the lock render state on successful render, or if monitors are inactive.
+        //
+        // When monitors are inactive on a TTY, they have no framebuffer attached,
+        // so no sensitive data from a last render will be visible.
+        //
+        // When the TTY is inactive, we don't know what the framebuffer state is. It might very well
+        // remain drawing the old frame, meaning we can't signal the lock yet.
         if res != RenderResult::Skipped || !self.monitors_active {
             state.lock_render_state = if is_locked {
                 LockRenderState::Locked
@@ -5252,7 +5258,7 @@ impl Niri {
         //
         // However, this should probably be restricted to sending frame callbacks to more surfaces,
         // to err on the safe side.
-        self.send_frame_callbacks(output);
+        self.send_frame_callbacks(output, monitors_active);
         backend.with_primary_renderer(|renderer| {
             #[cfg(feature = "xdp-gnome-screencast")]
             {
@@ -5596,8 +5602,8 @@ impl Niri {
         }
     }
 
-    pub fn send_frame_callbacks(&mut self, output: &Output) {
-        if !self.monitors_active {
+    pub fn send_frame_callbacks(&mut self, output: &Output, monitors_active: bool) {
+        if !monitors_active {
             return;
         }
 
