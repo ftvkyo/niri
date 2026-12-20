@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::iter::zip;
 use std::num::NonZeroU64;
+use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::rc::Rc;
@@ -24,7 +25,8 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
-    DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType, VrrSupport,
+    Colorspace, ConnectorColorState, DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata,
+    DrmEventTime, DrmNode, HdrOutputMetadata, NodeType, VrrSupport,
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
@@ -53,6 +55,7 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{DeviceFd, Transform};
+use smithay::wayland::color::management::ImageDescription;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
@@ -376,6 +379,17 @@ struct Surface {
     name: OutputName,
     compositor: GbmDrmCompositor,
     connector: connector::Handle,
+    /// Whether the driver and sink can do HDR on this connector: the connector exposes the
+    /// `Colorspace` (with BT2020_RGB) and `HDR_OUTPUT_METADATA` properties, and the sink's EDID
+    /// advertises the PQ EOTF.
+    hdr_supported: bool,
+    /// HDR capabilities parsed from the sink's EDID.
+    edid_hdr: EdidHdrInfo,
+    /// Valid range of the connector's `max bpc` property, if it has one.
+    max_bpc_range: Option<RangeInclusive<u32>>,
+    /// The last color state we tried to stage and the driver rejected. Tracked so a rejected
+    /// state isn't re-tested every frame (each test is an atomic TEST_ONLY commit).
+    failed_color_state: Option<ConnectorColorState>,
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
@@ -394,6 +408,38 @@ struct Surface {
 pub struct SurfaceDmabufFeedback {
     pub render: DmabufFeedback,
     pub scanout: DmabufFeedback,
+}
+
+/// HDR capabilities of the connected sink, parsed from its EDID (CTA HDR static metadata and
+/// colorimetry blocks).
+#[derive(Debug, Clone, Copy, Default)]
+struct EdidHdrInfo {
+    /// The sink accepts the SMPTE ST 2084 (PQ) EOTF.
+    pq: bool,
+    /// The sink supports BT.2020 RGB signal colorimetry.
+    bt2020_rgb: bool,
+    /// Desired content max luminance in cd/m² (0 = not provided).
+    max_luminance: u16,
+    /// Desired content min luminance in 0.0001 cd/m² units (0 = not provided).
+    min_luminance: u16,
+    /// Desired content max frame-average luminance in cd/m² (0 = not provided).
+    max_frame_avg_luminance: u16,
+}
+
+impl EdidHdrInfo {
+    fn from_edid(info: &libdisplay_info::info::Info) -> Self {
+        let hdr = info.hdr_static_metadata();
+        let colorimetry = info.supported_signal_colorimetry();
+        let lum_u16 = |v: f32| v.clamp(0.0, u16::MAX as f32).round() as u16;
+        Self {
+            pq: hdr.pq,
+            bt2020_rgb: colorimetry.bt2020_rgb,
+            max_luminance: lum_u16(hdr.desired_content_max_luminance),
+            // EDID reports cd/m²; the infoframe field is in 0.0001 cd/m² units.
+            min_luminance: lum_u16(hdr.desired_content_min_luminance * 10000.),
+            max_frame_avg_luminance: lum_u16(hdr.desired_content_max_frame_avg_luminance),
+        }
+    }
 }
 
 struct GammaProps {
@@ -709,19 +755,21 @@ impl Tty {
                     // Apply pending gamma changes and restore our existing gamma.
                     let device = self.devices.get_mut(&node).unwrap();
                     for surface in device.surfaces.values_mut() {
-                        if let Ok(mut props) =
+                        let config = self.config.borrow();
+                        let output_config = config.outputs.find(&surface.name);
+                        if output_config.is_some_and(|o| o.hdr.is_some()) {
+                            // The staged color state re-asserts itself on the next commit; give a
+                            // rejected one another chance after resume.
+                            surface.failed_color_state = None;
+                        } else if let Ok(mut props) =
                             ConnectorProperties::try_new(&device.drm, surface.connector)
                         {
-                            let max_bpc = self
-                                .config
-                                .borrow()
-                                .outputs
-                                .find(&surface.name)
-                                .and_then(|o| o.max_bpc);
+                            let max_bpc = output_config.and_then(|o| o.max_bpc);
                             set_connector_properties(&mut props, max_bpc, true);
                         } else {
                             warn!("failed to get connector properties");
                         }
+                        drop(config);
 
                         if let Some(gamma_props) = &mut surface.gamma_props {
                             if let Some(ramp) = surface.pending_gamma_change.take() {
@@ -1333,7 +1381,10 @@ impl Tty {
 
         let mut orientation = None;
         if let Ok(mut props) = ConnectorProperties::try_new(&device.drm, connector.handle()) {
-            set_connector_properties(&mut props, config.max_bpc, true);
+            // On HDR outputs, these properties ride smithay's atomic commits instead.
+            if config.hdr.is_none() {
+                set_connector_properties(&mut props, config.max_bpc, true);
+            }
 
             match props.get_panel_orientation() {
                 Ok(x) => orientation = Some(x),
@@ -1359,6 +1410,41 @@ impl Tty {
         let surface = device
             .drm
             .create_surface(crtc, mode, &[connector.handle()])?;
+
+        // HDR signalling needs the Colorspace (with BT2020_RGB) and HDR_OUTPUT_METADATA properties
+        // from the driver, plus a sink that accepts the PQ EOTF per its EDID.
+        let max_bpc_range = surface
+            .max_bpc_range(connector.handle())
+            .map_err(|err| warn!("error querying max bpc range: {err:?}"))
+            .ok()
+            .flatten();
+        let supports_bt2020 = surface
+            .supported_colorspaces(connector.handle())
+            .map_err(|err| warn!("error querying supported colorspaces: {err:?}"))
+            .is_ok_and(|cs| cs.contains(&Colorspace::Bt2020Rgb));
+        let supports_hdr_metadata = surface
+            .hdr_metadata_supported(connector.handle())
+            .unwrap_or(false);
+        let edid_hdr = get_edid_info(&device.drm, connector.handle())
+            .map(|info| EdidHdrInfo::from_edid(&info))
+            .unwrap_or_default();
+        let hdr_supported = supports_bt2020 && supports_hdr_metadata && edid_hdr.pq;
+        debug!(
+            supports_bt2020,
+            supports_hdr_metadata,
+            edid_pq = edid_hdr.pq,
+            edid_bt2020_rgb = edid_hdr.bt2020_rgb,
+            ?max_bpc_range,
+            "connector color capabilities"
+        );
+        if config.hdr.is_some() && !hdr_supported {
+            warn!(
+                "output {connector_name}: hdr is enabled in the config, but the driver or \
+                 display does not support it (Colorspace BT2020_RGB: {supports_bt2020}, \
+                 HDR_OUTPUT_METADATA: {supports_hdr_metadata}, EDID PQ: {})",
+                edid_hdr.pq,
+            );
+        }
 
         // Try to enable VRR if requested.
         match surface.vrr_supported(connector.handle()) {
@@ -1512,6 +1598,18 @@ impl Tty {
             }
         };
 
+        // Stage the initial (SDR) color state of an HDR output, so its max bpc rides the initial
+        // modeset.
+        if config.hdr.is_some() {
+            if let Err(err) = compositor.use_color_state(ConnectorColorState {
+                colorspace: Colorspace::Default,
+                hdr_metadata: None,
+                max_bpc: effective_max_bpc(&config, &max_bpc_range),
+            }) {
+                warn!("error staging initial connector color state: {err:?}");
+            }
+        }
+
         if self.debug_tint {
             compositor.set_debug_flags(DebugFlags::TINT);
         }
@@ -1560,6 +1658,10 @@ impl Tty {
         let surface = Surface {
             name: output_name,
             connector: connector.handle(),
+            hdr_supported,
+            edid_hdr,
+            max_bpc_range,
+            failed_color_state: None,
             compositor,
             dmabuf_feedback,
             gamma_props,
@@ -1925,6 +2027,55 @@ impl Tty {
             // This branch hits any time we try to render while the user had switched to a
             // different VT, so don't print anything here.
             return rv;
+        }
+
+        // Reconcile HDR signalling with the content about to be shown. HDR must be enabled for the
+        // output in the config, supported by driver and sink, and the output must be showing a
+        // fullscreen surface tagged as HDR (Phase 1 passthrough). The desired state is only
+        // *staged* here; smithay applies it inside its own commit as a single atomic modeset
+        // together with mode, CRTC and plane state (committing connector color properties
+        // standalone hangs some drivers, notably nvidia).
+        {
+            let config = self.config.borrow();
+            let output_config = config.outputs.find(&surface.name);
+            let hdr_allowed =
+                output_config.is_some_and(|o| o.hdr.is_some()) && surface.hdr_supported;
+            let max_bpc = output_config
+                .map(|o| effective_max_bpc(o, &surface.max_bpc_range))
+                .unwrap_or(None);
+            drop(config);
+
+            let hdr_desc = hdr_allowed
+                .then(|| niri.output_hdr_image_description(output))
+                .flatten();
+            let desired = ConnectorColorState {
+                colorspace: if hdr_desc.is_some() {
+                    Colorspace::Bt2020Rgb
+                } else {
+                    Colorspace::Default
+                },
+                hdr_metadata: hdr_desc.map(|desc| build_hdr_metadata(&desc, &surface.edid_hdr)),
+                max_bpc,
+            };
+
+            if surface.compositor.pending_color_state() != desired
+                && surface.failed_color_state != Some(desired)
+            {
+                match surface.compositor.use_color_state(desired) {
+                    Ok(()) => {
+                        surface.failed_color_state = None;
+                        info!(
+                            connector = surface.name.connector,
+                            hdr = desired.hdr_metadata.is_some(),
+                            "updated HDR signalling to match content"
+                        );
+                    }
+                    Err(err) => {
+                        surface.failed_color_state = Some(desired);
+                        warn!("failed to update HDR signalling: {err:?}");
+                    }
+                }
+            }
         }
 
         let mut renderer = match self.gpu_manager.renderer(
@@ -2492,7 +2643,11 @@ impl Tty {
                     },
                 };
 
-                if let Ok(mut props) = ConnectorProperties::try_new(&device.drm, surface.connector)
+                if config.hdr.is_some() {
+                    // Give a previously rejected color state another chance with the new config.
+                    surface.failed_color_state = None;
+                } else if let Ok(mut props) =
+                    ConnectorProperties::try_new(&device.drm, surface.connector)
                 {
                     set_connector_properties(&mut props, config.max_bpc, false);
                 } else {
@@ -3529,6 +3684,54 @@ fn set_connector_properties(
     }
 }
 
+/// The `max bpc` to request on an HDR output: the configured value, or 10 (HDR needs at least 10
+/// bits per channel so the PQ signal isn't crushed). Clamped to the connector's supported range;
+/// `None` on SDR outputs, whose `max bpc` is set separately, and when the connector has no `max
+/// bpc` property at all.
+fn effective_max_bpc(
+    output: &niri_config::Output,
+    range: &Option<RangeInclusive<u32>>,
+) -> Option<u32> {
+    output.hdr.as_ref()?;
+    let range = range.as_ref()?;
+    let requested = output.max_bpc.map_or(10, |max_bpc| max_bpc.0 as u32);
+    Some(requested.clamp(*range.start(), *range.end()))
+}
+
+/// Builds the HDR static metadata to signal on the connector for a client's image description:
+/// a PQ infoframe with BT.2020 mastering primaries and D65 white point.
+///
+/// Luminance priority: what the client provided (clamped to the sink's EDID capabilities) >
+/// the sink's EDID desired-content values > conservative ~500 nit placeholders.
+fn build_hdr_metadata(desc: &ImageDescription, edid: &EdidHdrInfo) -> HdrOutputMetadata {
+    let to_u16 = |v: u32| v.min(u16::MAX as u32) as u16;
+    // Clamps a client-provided value to the sink's EDID capability, when the EDID has one.
+    let clamp_to = |v: u16, edid_cap: u16| if edid_cap > 0 { v.min(edid_cap) } else { v };
+
+    let max_luminance = desc
+        .mastering_luminance
+        .map(|(_, max)| clamp_to(to_u16(max), edid.max_luminance))
+        .or((edid.max_luminance > 0).then_some(edid.max_luminance))
+        .unwrap_or(500);
+    let min_luminance = desc
+        .mastering_luminance
+        .map(|(min, _)| to_u16(min).max(edid.min_luminance))
+        .or((edid.min_luminance > 0).then_some(edid.min_luminance))
+        .unwrap_or(50);
+    let max_cll = desc
+        .max_cll
+        .map(|v| clamp_to(to_u16(v), edid.max_luminance))
+        .or((edid.max_luminance > 0).then_some(edid.max_luminance))
+        .unwrap_or(500);
+    let max_fall = desc
+        .max_fall
+        .map(|v| clamp_to(to_u16(v), edid.max_frame_avg_luminance))
+        .or((edid.max_frame_avg_luminance > 0).then_some(edid.max_frame_avg_luminance))
+        .unwrap_or(500);
+
+    HdrOutputMetadata::pq_bt2020(max_luminance, min_luminance, max_cll, max_fall)
+}
+
 fn is_vrr_capable(device: &DrmDevice, connector: connector::Handle) -> Option<bool> {
     let (_, info, value) = find_drm_property(device, connector, "vrr_capable")?;
     info.value_type().convert_value(value).as_boolean()
@@ -3650,8 +3853,76 @@ mod tests {
     use insta::assert_debug_snapshot;
     use niri_config::output::Modeline;
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
+    use smithay::wayland::color::management::ImageDescription;
 
-    use crate::backend::tty::{calculate_drm_mode_from_modeline, calculate_mode_cvt};
+    use crate::backend::tty::{
+        build_hdr_metadata, calculate_drm_mode_from_modeline, calculate_mode_cvt, EdidHdrInfo,
+    };
+
+    #[test]
+    fn hdr_metadata_luminance_priorities() {
+        let pq_desc = ImageDescription {
+            transfer: smithay::wayland::color::management::TransferFunction::St2084Pq,
+            primaries: smithay::wayland::color::management::PrimariesOption {
+                named: Some(smithay::wayland::color::management::Primaries::Bt2020),
+                values: None,
+            },
+            max_cll: None,
+            max_fall: None,
+            mastering_luminance: None,
+            mastering_primaries: None,
+            luminances: None,
+            windows_scrgb: false,
+            windows_bt2100: false,
+        };
+        let edid = EdidHdrInfo {
+            pq: true,
+            bt2020_rgb: true,
+            max_luminance: 800,
+            min_luminance: 100,
+            max_frame_avg_luminance: 600,
+        };
+
+        // No client data, no EDID data: conservative placeholders.
+        let meta = build_hdr_metadata(&pq_desc, &EdidHdrInfo::default());
+        assert_eq!(meta.max_display_mastering_luminance, 500);
+        assert_eq!(meta.min_display_mastering_luminance, 50);
+        assert_eq!(meta.max_cll, 500);
+        assert_eq!(meta.max_fall, 500);
+
+        // No client data: EDID desired-content values win.
+        let meta = build_hdr_metadata(&pq_desc, &edid);
+        assert_eq!(meta.max_display_mastering_luminance, 800);
+        assert_eq!(meta.min_display_mastering_luminance, 100);
+        assert_eq!(meta.max_cll, 800);
+        assert_eq!(meta.max_fall, 600);
+
+        // Client data within the sink's capabilities is used as-is.
+        let desc = ImageDescription {
+            mastering_luminance: Some((200, 700)),
+            max_cll: Some(650),
+            max_fall: Some(300),
+            ..pq_desc
+        };
+        let meta = build_hdr_metadata(&desc, &edid);
+        assert_eq!(meta.max_display_mastering_luminance, 700);
+        assert_eq!(meta.min_display_mastering_luminance, 200);
+        assert_eq!(meta.max_cll, 650);
+        assert_eq!(meta.max_fall, 300);
+
+        // Client data beyond the sink's capabilities is clamped to the EDID.
+        let desc = ImageDescription {
+            mastering_luminance: Some((1, 4000)),
+            max_cll: Some(4000),
+            max_fall: Some(2000),
+            ..pq_desc
+        };
+        let meta = build_hdr_metadata(&desc, &edid);
+        assert_eq!(meta.max_display_mastering_luminance, 800);
+        assert_eq!(meta.min_display_mastering_luminance, 100);
+        assert_eq!(meta.max_cll, 800);
+        assert_eq!(meta.max_fall, 600);
+    }
 
     #[test]
     fn test_calculate_drmmode_from_modeline() {
