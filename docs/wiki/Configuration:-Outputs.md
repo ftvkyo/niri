@@ -307,54 +307,42 @@ output "HDMI-A-1" {
 <sup>Since: next release</sup>
 
 > [!CAUTION]
-> HDR support is experimental and currently limited to a **single fullscreen application**.
-> There is no color-managed compositing yet, so HDR will only look correct when one HDR
-> application is fullscreen and alone on the output.
+> HDR support is experimental.
 
-Opts this output into HDR. When present, niri:
+Enable HDR on this output.
 
-- advertises the `wp-color-management-v1` protocol to clients (so an HDR app, e.g. `mpv --vo=gpu-next`
-  or gamescope, can tell niri its content is HDR);
-- requests at least 10 `max-bpc`;
-- while a fullscreen application is showing HDR (PQ / BT.2020) content, switches the output into HDR
-  mode (sets the connector to BT.2020 and attaches a PQ `HDR_OUTPUT_METADATA` infoframe), and reverts
-  to SDR when it stops.
+With `hdr` on any output, niri advertises the `wp-color-management-v1` protocol, so that applications like gamescope, mpv with `--vo=gpu-next` or Proton's Wayland driver can tell niri that their content is HDR.
+Without `hdr` on any output, niri doesn't advertise the protocol and renders exactly as before.
+Adding or removing `hdr` from the config needs a restart of niri for applications to see the protocol appear or disappear.
 
-With no `hdr` node on any output, color management is not advertised at all and behavior is unchanged.
-HDR signalling only works on the TTY backend, and requires a GPU/display that exposes the HDR
-connector properties (amdgpu, recent Intel, and nvidia do).
+On an output in HDR, niri signals BT.2020 colorimetry and a PQ (SMPTE ST 2084) HDR metadata infoframe to the display, and sets `max-bpc` to 10 unless you set it yourself.
+The metadata comes from the fullscreen application when it provides any, limited to what the display reports in its EDID.
 
-The optional `mode` property controls when the output is in HDR:
+HDR needs the tty backend, a GPU driver that exposes the `Colorspace` and `HDR_OUTPUT_METADATA` connector properties (amdgpu does), and a display whose EDID reports PQ support.
+When the output can't do HDR, niri warns in its log and keeps it in SDR.
 
-- `mode="auto"` (the default): the output stays SDR and switches into HDR while a fullscreen
-  application shows HDR content (passthrough). Applications are told to prefer HDR (PQ / BT.2020)
-  once they are the active fullscreen window, so clients that listen for preference changes (SDL3
-  games, mpv with `--target-colorspace-hint`) switch to HDR when they go fullscreen. Entering and
-  leaving HDR is a modeset (expect a brief blank).
-- `mode="on"`: the output is always in HDR. SDR content (the desktop, windowed applications) is
-  composited into the HDR blend space, windowed HDR content displays correctly alongside it, and
-  applications are told to prefer HDR upfront — use this for games that only probe HDR support once
-  at startup. There is no modeset when entering or leaving fullscreen. Costs: SDR-only fullscreen
-  applications lose direct scanout on this output, and the cursor is rendered without the cursor
-  plane.
+The `mode` property sets when the output is in HDR:
 
-The optional `reference-luminance` child (in cd/m²) is the luminance that SDR white (full white in
-an SDR application) is displayed at while the output is in HDR. Defaults to 203 (the BT.2408
-reference); raise it if the SDR desktop looks too dim next to HDR content.
+- `mode="auto"`, the default: the output switches to HDR while the active fullscreen window shows HDR content, and back to SDR when it stops.
+  The active fullscreen window is told that the output prefers HDR, so applications that follow that preference switch to HDR when they go fullscreen.
+  Switching is a modeset, so the display may blank briefly.
+- `mode="on"`: the output stays in HDR.
+  Windows and the rest of the desktop are encoded into HDR, so HDR and SDR windows show correctly side by side, and every window is told that the output prefers HDR, which helps games that only check for HDR at startup.
+  On this output, the cursor doesn't use the cursor plane, and fullscreen SDR windows don't get direct scanout.
 
-Screenshots and screencasts of HDR outputs are rendered in SDR; HDR application content appears
-washed out in them.
+`reference-luminance` sets the brightness of SDR white in an HDR output, in nits.
+The default is 203; raise it if SDR content looks dim next to HDR content.
+
+Screenshots and screencasts are always SDR: niri converts HDR content to SDR for them.
 
 ```kdl
-// Enable HDR on the internal display.
-output "eDP-1" {
+output "DP-1" {
     hdr
 }
 
-// Games that only probe HDR at startup: advertise HDR upfront.
-output "DP-1" {
+output "HDMI-A-1" {
     hdr mode="on" {
-        reference-luminance 203
+        reference-luminance 250
     }
 }
 ```
