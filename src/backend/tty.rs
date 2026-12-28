@@ -395,6 +395,8 @@ struct Surface {
     /// The last color state we tried to stage and the driver rejected. Tracked so a rejected
     /// state isn't re-tested every frame (each test is an atomic TEST_ONLY commit).
     failed_color_state: Option<ConnectorColorState>,
+    /// How many frames in a row failed while switching to HDR.
+    failed_hdr_frames: u8,
     /// The blend space of the last rendered frame: `Some(reference luminance)` = HDR, `None`
     /// = SDR. Blend changes alter shader output without damaging anything, so a change forces
     /// a full redraw.
@@ -417,6 +419,41 @@ struct Surface {
 pub struct SurfaceDmabufFeedback {
     pub render: DmabufFeedback,
     pub scanout: DmabufFeedback,
+}
+
+impl Surface {
+    /// Goes back to SDR signalling after several failed frames while switching the output to HDR.
+    ///
+    /// Staging the color state tests it with a plain framebuffer, so the real frame can still fail,
+    /// and retrying it forever would leave the output frozen. HDR gets another chance once the
+    /// output wanted a different state in the meantime, or on session resume.
+    fn on_frame_failed(&mut self) {
+        let pending = self.compositor.pending_color_state();
+        let is_entering = pending.hdr_metadata.is_some()
+            && self.compositor.current_color_state().hdr_metadata.is_none();
+        if !is_entering {
+            return;
+        }
+
+        self.failed_hdr_frames += 1;
+        if self.failed_hdr_frames < 3 {
+            return;
+        }
+        self.failed_hdr_frames = 0;
+
+        let sdr = ConnectorColorState {
+            colorspace: Colorspace::Default,
+            hdr_metadata: None,
+            max_bpc: pending.max_bpc,
+        };
+        match self.compositor.use_color_state(sdr) {
+            Ok(()) => {
+                warn!("output {}: giving up on HDR", self.name.connector);
+                self.failed_color_state = Some(pending);
+            }
+            Err(err) => warn!("failed to go back to SDR signalling: {err:?}"),
+        }
+    }
 }
 
 /// HDR capabilities of the connected sink, parsed from its EDID (CTA HDR static metadata and
@@ -1702,6 +1739,7 @@ impl Tty {
             edid_hdr,
             max_bpc_range,
             failed_color_state: None,
+            failed_hdr_frames: 0,
             last_blend: None,
             compositor,
             dmabuf_feedback,
@@ -2066,9 +2104,9 @@ impl Tty {
             let hdr_desc = hdr_allowed
                 .then(|| niri.output_hdr_image_description(output))
                 .flatten();
-            let blend_hdr = hdr_allowed && (always_on || hdr_desc.is_some());
+            let want_hdr = hdr_allowed && (always_on || hdr_desc.is_some());
 
-            let desired = if blend_hdr {
+            let desired = if want_hdr {
                 // Without fullscreen HDR content, the metadata comes from the sink's EDID.
                 let desc = hdr_desc.unwrap_or(ImageDescription {
                     transfer: CmTransferFunction::St2084Pq,
@@ -2097,9 +2135,9 @@ impl Tty {
                 }
             };
 
-            if surface.compositor.pending_color_state() != desired
-                && surface.failed_color_state != Some(desired)
-            {
+            if surface.compositor.pending_color_state() == desired {
+                surface.failed_color_state = None;
+            } else if surface.failed_color_state != Some(desired) {
                 match surface.compositor.use_color_state(desired) {
                     Ok(()) => {
                         surface.failed_color_state = None;
@@ -2115,6 +2153,11 @@ impl Tty {
                     }
                 }
             }
+
+            // Follow the signalling rather than the config: when the driver rejects HDR, the frame
+            // must stay SDR too.
+            let pending = surface.compositor.pending_color_state();
+            let blend_hdr = pending.hdr_metadata.is_some();
 
             (blend_hdr, hdr_desc.is_some(), reference_luminance)
         };
@@ -2254,6 +2297,7 @@ impl Tty {
 
                             // Put the Tracy frame back since we are expecting a VBlank.
                             surface.vblank_frame = vblank_frame;
+                            surface.failed_hdr_frames = 0;
 
                             return RenderResult::Submitted;
                         }
@@ -2267,6 +2311,8 @@ impl Tty {
                             // again. Reset the buffer ages, so that the damage tracker doesn't
                             // prevent us from submitting the same red frame.
                             drm_compositor.reset_buffer_ages();
+
+                            surface.on_frame_failed();
                         }
                     }
                 } else {
@@ -2276,6 +2322,8 @@ impl Tty {
             Err(err) => {
                 // Can fail if we switched to a different TTY.
                 warn!("error rendering frame: {err}");
+
+                surface.on_frame_failed();
             }
         }
 
