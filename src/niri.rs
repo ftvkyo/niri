@@ -174,7 +174,7 @@ use crate::protocols::output_management::OutputManagementManagerState;
 use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
 use crate::protocols::xx_hotkey::XxHotkeyManagerState;
 use crate::render_helpers::blend::{
-    set_sdr_capture_blend, BlendSurfaceRenderElement, DEFAULT_REFERENCE_LUMINANCE,
+    set_sdr_capture_blend, BlendSurfaceRenderElement, ContentColor, DEFAULT_REFERENCE_LUMINANCE,
 };
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
@@ -8520,10 +8520,10 @@ fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription>
                 let mut guard = states
                     .cached_state
                     .get::<ColorManagementSurfaceCachedState>();
-                if let Some(desc) = guard.current().description {
-                    if desc.is_hdr() {
-                        found = Some(desc);
-                    }
+                // Not ImageDescription::is_hdr(), which includes SDR content in BT.2020.
+                let desc = guard.current().description;
+                if ContentColor::from_description(desc).is_hdr() {
+                    found = desc;
                 }
             }
         },

@@ -287,6 +287,28 @@ fn windows_scrgb_engages_hdr() {
 }
 
 #[test]
+fn wide_gamut_sdr_does_not_engage_hdr() {
+    // SDR UHD video has BT.2020 primaries with an SDR transfer function.
+    let mut f = fixture_with_hdr_mode_on();
+
+    let id = f.add_client();
+    let surface = fullscreen_window(&mut f, id);
+
+    f.client(id).create_and_attach_hdr_description(
+        &surface,
+        TransferFunction::Gamma22,
+        Primaries::Bt2020,
+        RenderIntent::Perceptual,
+    );
+    f.roundtrip(id);
+    f.client(id).window(&surface).surface.commit();
+    f.double_roundtrip(id);
+
+    let output = f.niri_output(1);
+    assert_eq!(f.niri().output_hdr_image_description(&output), None);
+}
+
+#[test]
 fn windows_bt2100_engages_hdr() {
     // winewayland maps VK_COLOR_SPACE_HDR10_ST2084_EXT swapchains through the v3
     // create_windows_bt2100 request; the description must become ready, attach, and engage

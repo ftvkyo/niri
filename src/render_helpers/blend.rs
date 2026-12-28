@@ -155,6 +155,11 @@ impl ContentColor {
         }
     }
 
+    /// Whether the content needs an output in HDR to show its full range.
+    pub fn is_hdr(self) -> bool {
+        !matches!(self, ContentColor::Sdr { .. })
+    }
+
     /// Whether the raw buffer shows correctly on an output in HDR (`hdr_frame`) or SDR, meaning
     /// that direct scanout can skip the blend shaders.
     fn can_scan_out(self, hdr_frame: bool) -> bool {
@@ -851,6 +856,9 @@ mod tests {
                 gamut: ContentGamut::Bt2020
             }
         );
+        assert!(!ContentColor::from_description(Some(wide_sdr)).is_hdr());
+        assert!(ContentColor::from_description(Some(pq)).is_hdr());
+        assert!(ContentColor::from_description(Some(mesa_scrgb)).is_hdr());
     }
 
     #[test]
