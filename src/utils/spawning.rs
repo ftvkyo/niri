@@ -304,6 +304,12 @@ pub fn run_spawnserver() -> anyhow::Result<()> {
 fn prepare_spawnserver() -> Option<async_process::Child> {
     let _span = tracy_client::span!();
 
+    // In tests, the executable is the test harness. It takes the limits for test name filters, so
+    // a matching test that creates another Niri would make it run itself forever.
+    if cfg!(test) {
+        return None;
+    }
+
     let mut spawnserver = if std::fs::exists("/proc/self/exe").map_err(|_| ()) == Ok(true) {
         std::process::Command::new("/proc/self/exe")
     } else {
