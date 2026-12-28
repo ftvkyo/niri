@@ -23,9 +23,10 @@ use smithay::wayland::color::management::{
     Chromaticities, ImageDescription, Primaries as CmPrimaries, PrimariesOption,
     TransferFunction as CmTransferFunction,
 };
+use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
 use super::colorimetry::{self, Mat3};
-use super::renderer::AsGlesFrame as _;
+use super::renderer::{AsGlesFrame as _, AsGlesRenderer as _};
 use super::shaders::Shaders;
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 
@@ -151,6 +152,16 @@ impl ContentColor {
         match desc.transfer {
             CmTransferFunction::St2084Pq | CmTransferFunction::Hlg => ContentColor::HdrPq { gamut },
             _ => ContentColor::Sdr { gamut },
+        }
+    }
+
+    /// Whether the raw buffer shows correctly on an output in HDR (`hdr_frame`) or SDR, meaning
+    /// that direct scanout can skip the blend shaders.
+    fn can_scan_out(self, hdr_frame: bool) -> bool {
+        match self {
+            ContentColor::Sdr { .. } => !hdr_frame,
+            ContentColor::HdrPq { gamut } => hdr_frame && gamut.matrix_to(true).is_none(),
+            ContentColor::Linear { .. } => false,
         }
     }
 }
@@ -449,10 +460,9 @@ pub fn srgb_to_pq(color: Color32F, ref_lum_scale: f32) -> Color32F {
 /// (from its committed image description).
 ///
 /// For blend-space (PQ) content the frame-wide blend-space texture program is suspended around
-/// the draw, so the client's PQ values pass through numerically, and underlying storage is
-/// delegated so direct scanout keeps working. For scRGB content the frame program is swapped
-/// for one applying the absolute scRGB encode, and direct scanout is prevented (the raw linear
-/// buffer must not reach a PQ-signalled connector).
+/// the draw, so the client's PQ values pass through numerically. For scRGB content the frame
+/// program is swapped for one applying the absolute scRGB encode. Direct scanout is only possible
+/// when the raw buffer already matches the color space that the output is in.
 #[derive(Debug)]
 pub struct BlendSurfaceRenderElement<R: Renderer> {
     inner: WaylandSurfaceRenderElement<R>,
@@ -474,6 +484,16 @@ impl<R: Renderer> BlendSurfaceRenderElement<R> {
 
     pub fn content(&self) -> ContentColor {
         self.content
+    }
+
+    fn can_expose_storage(&self, storage: &UnderlyingStorage<'_>, hdr_frame: bool) -> bool {
+        // Single-pixel buffers are never scanned out: DrmCompositor turns them into the clear color,
+        // which goes through the solid color transform.
+        let is_single_pixel = matches!(
+            storage,
+            UnderlyingStorage::Wayland(buffer) if get_single_pixel_buffer(buffer).is_ok()
+        );
+        is_single_pixel || self.content.can_scan_out(hdr_frame)
     }
 }
 
@@ -641,12 +661,10 @@ impl RenderElement<GlesRenderer> for BlendSurfaceRenderElement<GlesRenderer> {
     }
 
     fn underlying_storage(&self, renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
-        // Extended-linear buffers need the GL encode; their raw values must not be scanned
-        // out.
-        if matches!(self.content, ContentColor::Linear { .. }) {
-            return None;
-        }
-        self.inner.underlying_storage(renderer)
+        let hdr_frame = FrameBlendState::get(renderer).hdr_pq.get();
+        let storage = self.inner.underlying_storage(renderer)?;
+        self.can_expose_storage(&storage, hdr_frame)
+            .then_some(storage)
     }
 }
 
@@ -675,18 +693,38 @@ impl<'render> RenderElement<TtyRenderer<'render>>
         &self,
         renderer: &mut TtyRenderer<'render>,
     ) -> Option<UnderlyingStorage<'_>> {
-        // Extended-linear buffers need the GL encode; their raw values must not be scanned
-        // out.
-        if matches!(self.content, ContentColor::Linear { .. }) {
-            return None;
-        }
-        self.inner.underlying_storage(renderer)
+        let hdr_frame = FrameBlendState::get(renderer.as_gles_renderer())
+            .hdr_pq
+            .get();
+        let storage = self.inner.underlying_storage(renderer)?;
+        self.can_expose_storage(&storage, hdr_frame)
+            .then_some(storage)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanout_needs_matching_color_space() {
+        let pq = ContentColor::from_description(Some(ImageDescription::WINDOWS_BT2100));
+        let scrgb = ContentColor::from_description(Some(ImageDescription::WINDOWS_SCRGB));
+        let pq_srgb = ContentColor::HdrPq {
+            gamut: ContentGamut::Srgb,
+        };
+
+        // (content, can scan out in SDR, can scan out in HDR)
+        for (content, sdr, hdr) in [
+            (ContentColor::default(), true, false),
+            (pq, false, true),
+            (pq_srgb, false, false),
+            (scrgb, false, false),
+        ] {
+            assert_eq!(content.can_scan_out(false), sdr, "{content:?} in SDR");
+            assert_eq!(content.can_scan_out(true), hdr, "{content:?} in HDR");
+        }
+    }
 
     #[test]
     fn content_color_classification() {
